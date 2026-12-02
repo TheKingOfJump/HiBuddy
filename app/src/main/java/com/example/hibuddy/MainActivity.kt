@@ -427,6 +427,7 @@ class MainActivity : AppCompatActivity() {
         setupAttempt = 0
         isSessionStarting = true
         stopWakeListening()
+        rememberSessionTail()
         clearTranscript()
         val model = presetModel()
         updateStatus("Apro la sessione con ${model.removePrefix("models/")}...")
@@ -617,6 +618,7 @@ class MainActivity : AppCompatActivity() {
         audioTrack?.release()
         audioTrack = null
         leaveVoiceSession()
+        rememberSessionTail()
         updateStatus("Sessione terminata")
         maybeResumeWake()
     }
@@ -668,6 +670,27 @@ class MainActivity : AppCompatActivity() {
                             )
                             .put(
                                 toolDeclaration(
+                                    "ricorda",
+                                    "Salva per sempre un fatto importante sull'utente: nome, gusti, famiglia, appuntamenti.",
+                                    listOf("testo" to "Il fatto da ricordare, in una frase breve")
+                                )
+                            )
+                            .put(
+                                toolDeclaration(
+                                    "cosa_ricordi",
+                                    "Elenca i fatti salvati in memoria.",
+                                    emptyList()
+                                )
+                            )
+                            .put(
+                                toolDeclaration(
+                                    "dimentica",
+                                    "Cancella dalla memoria un fatto che contiene il testo indicato.",
+                                    listOf("testo" to "Parte del fatto da dimenticare")
+                                )
+                            )
+                            .put(
+                                toolDeclaration(
                                     "svuota_lista",
                                     "Svuota completamente una lista salvata.",
                                     listOf("lista" to "Nome della lista")
@@ -688,10 +711,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 put("systemInstruction", JSONObject().apply {
                     put("parts", JSONArray().put(JSONObject().apply {
-                        put("text", "Sei HiBuddy, un assistente personale italiano conciso, amichevole e utile. Rispondi sempre in italiano a voce. " +
-                            "Hai una memoria permanente fatta di liste (per esempio la lista della spesa): quando l'utente chiede di segnare, " +
-                            "ricordare o aggiungere qualcosa usa gli strumenti disponibili, quando chiede cosa manca o cosa c'e' nella lista " +
-                            "usa leggi_lista, e conferma sempre in una frase quello che hai salvato.")
+                        put("text", systemInstructionText())
                     }))
                 })
             } else {
@@ -996,6 +1016,114 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    private fun memoryFile() = File(filesDir, "memoria.json")
+
+    private fun loadMemory(): JSONObject {
+        return try {
+            val file = memoryFile()
+            if (file.exists()) JSONObject(file.readText()) else JSONObject()
+        } catch (t: Throwable) {
+            JSONObject()
+        }
+    }
+
+    private fun saveMemory(memory: JSONObject) {
+        try {
+            memoryFile().writeText(memory.toString())
+        } catch (t: Throwable) {
+            debugLog("errore salvataggio memoria: ${t.message}")
+        }
+    }
+
+    private fun addFact(text: String): String {
+        val fact = text.trim()
+        if (fact.isEmpty()) return "Nessun fatto da salvare"
+        val memory = loadMemory()
+        val facts = memory.optJSONArray("fatti") ?: JSONArray()
+        for (i in 0 until facts.length()) {
+            if (facts.optString(i).equals(fact, ignoreCase = true)) return "Lo sapevo gia': $fact"
+        }
+        facts.put(fact)
+        try {
+            memory.put("fatti", facts)
+        } catch (t: Throwable) {
+            return "Errore nel salvataggio"
+        }
+        saveMemory(memory)
+        return "Ricordato: $fact"
+    }
+
+    private fun readFacts(): String {
+        val facts = loadMemory().optJSONArray("fatti")
+        if (facts == null || facts.length() == 0) return "Non ho ancora nulla in memoria"
+        val builder = StringBuilder()
+        for (i in 0 until facts.length()) {
+            if (i > 0) builder.append("; ")
+            builder.append(facts.optString(i))
+        }
+        return builder.toString()
+    }
+
+    private fun forgetFact(text: String): String {
+        val needle = text.trim().lowercase()
+        if (needle.isEmpty()) return "Nessun fatto indicato"
+        val memory = loadMemory()
+        val facts = memory.optJSONArray("fatti") ?: return "Non ho nulla in memoria"
+        val kept = JSONArray()
+        var removed = 0
+        for (i in 0 until facts.length()) {
+            val fact = facts.optString(i)
+            if (fact.lowercase().contains(needle)) removed++ else kept.put(fact)
+        }
+        if (removed == 0) return "Non trovato in memoria: $text"
+        try {
+            memory.put("fatti", kept)
+        } catch (t: Throwable) {
+            return "Errore nella cancellazione"
+        }
+        saveMemory(memory)
+        return "Dimenticato ($removed)"
+    }
+
+    // The Live API keeps no context between connections: the tail of each
+    // conversation is stored so the next session can pick it up again.
+    private fun rememberSessionTail() {
+        val text = transcript.toString().trim()
+        if (text.length < 40) return
+        val tail = if (text.length > 1200) text.substring(text.length - 1200) else text
+        val memory = loadMemory()
+        try {
+            memory.put("ultima_sessione", tail)
+        } catch (t: Throwable) {
+            return
+        }
+        saveMemory(memory)
+    }
+
+    private fun systemInstructionText(): String {
+        val builder = StringBuilder(
+            "Sei HiBuddy, un assistente personale italiano conciso, amichevole e utile. Rispondi sempre in italiano a voce. " +
+                "Hai una memoria permanente che sopravvive alla chiusura dell'app: quando l'utente ti dice qualcosa di importante " +
+                "su di se' (nome, gusti, famiglia, appuntamenti, abitudini) salvalo con lo strumento ricorda. " +
+                "Usa gli strumenti anche per le liste (per esempio la lista della spesa): aggiungi_elemento, leggi_lista, " +
+                "rimuovi_elemento. Se l'utente chiede cosa ricordi, usa cosa_ricordi e rispondi elencando i fatti. " +
+                "Conferma sempre in una frase quello che hai salvato."
+        )
+        val memory = loadMemory()
+        val facts = memory.optJSONArray("fatti")
+        if (facts != null && facts.length() > 0) {
+            builder.append("\n\nFatti che hai gia' in memoria:")
+            for (i in 0 until facts.length()) {
+                builder.append("\n- ").append(facts.optString(i))
+            }
+        }
+        val last = memory.optString("ultima_sessione").trim()
+        if (last.isNotEmpty()) {
+            builder.append("\n\nEstratto della conversazione precedente, per continuita':\n").append(last)
+        }
+        return builder.toString()
+    }
+
     private fun notesFile() = File(filesDir, "liste.json")
 
     private fun loadNotes(): JSONObject {
@@ -1118,6 +1246,9 @@ class MainActivity : AppCompatActivity() {
                 "rimuovi_elemento" -> removeItem(args.optString("lista"), args.optString("elemento"))
                 "svuota_lista" -> clearList(args.optString("lista"))
                 "elenca_liste" -> listNames()
+                "ricorda" -> addFact(args.optString("testo"))
+                "cosa_ricordi" -> readFacts()
+                "dimentica" -> forgetFact(args.optString("testo"))
                 else -> "Strumento sconosciuto: $name"
             }
             debugLog("strumento $name -> $result")
@@ -1131,13 +1262,34 @@ class MainActivity : AppCompatActivity() {
         webSocket?.send(payload.toString())
     }
 
+    private fun clearAllMemory() {
+        val memory = JSONObject()
+        try {
+            memory.put("fatti", JSONArray())
+            memory.put("ultima_sessione", "")
+        } catch (t: Throwable) {
+            return
+        }
+        saveMemory(memory)
+    }
+
     private fun showNotes() {
         val notes = loadNotes()
         val text = StringBuilder()
+        val facts = loadMemory().optJSONArray("fatti")
+        text.append("MEMORIA\n")
+        if (facts == null || facts.length() == 0) {
+            text.append("  (vuota)\n")
+        } else {
+            for (i in 0 until facts.length()) {
+                text.append("  - ").append(facts.optString(i)).append('\n')
+            }
+        }
+        text.append("\nLISTE\n")
         val keys = notes.keys()
         if (!keys.hasNext()) {
-            text.append("Nessuna nota salvata.\n\n")
-            text.append("Prova a dire: \"HiBuddy, aggiungi il latte alla lista della spesa\".")
+            text.append("  (nessuna lista salvata)\n")
+            text.append("\nProva a dire: \"HiBuddy, aggiungi il latte alla lista della spesa\".")
         } else {
             while (keys.hasNext()) {
                 val name = keys.next()
@@ -1160,10 +1312,21 @@ class MainActivity : AppCompatActivity() {
             setPadding(24, 24, 24, 24)
         }
         android.app.AlertDialog.Builder(this)
-            .setTitle("Note e liste")
+            .setTitle("Memoria, note e liste")
             .setView(ScrollView(this).apply { addView(view) })
             .setPositiveButton("Chiudi", null)
             .setNeutralButton("Condividi") { _, _ -> shareNotes(text.toString()) }
+            .setNegativeButton("Dimentica memoria") { _, _ ->
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Cancellare la memoria?")
+                    .setMessage("HiBuddy dimentichera' i fatti salvati e la conversazione precedente. Le liste restano.")
+                    .setPositiveButton("Cancella") { _, _ ->
+                        clearAllMemory()
+                        updateStatus("Memoria cancellata")
+                    }
+                    .setNegativeButton("Annulla", null)
+                    .show()
+            }
             .show()
     }
 
@@ -1814,6 +1977,7 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         stopWakeListening()
+        rememberSessionTail()
     }
 
     override fun onDestroy() {
