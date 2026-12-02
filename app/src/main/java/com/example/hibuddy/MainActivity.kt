@@ -42,6 +42,8 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
@@ -126,6 +128,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingFrame = false
     @Volatile
     private var currentModel = MODEL
+    private var summarizedLength = 0
     private var wakeMode = false
     private var wakeListening = false
     private var wakeRestartDelay = 800L
@@ -428,6 +431,8 @@ class MainActivity : AppCompatActivity() {
         isSessionStarting = true
         stopWakeListening()
         rememberSessionTail()
+        summarizeSession()
+        summarizedLength = 0
         clearTranscript()
         val model = presetModel()
         updateStatus("Apro la sessione con ${model.removePrefix("models/")}...")
@@ -619,6 +624,7 @@ class MainActivity : AppCompatActivity() {
         audioTrack = null
         leaveVoiceSession()
         rememberSessionTail()
+        summarizeSession()
         updateStatus("Sessione terminata")
         maybeResumeWake()
     }
@@ -1090,7 +1096,7 @@ class MainActivity : AppCompatActivity() {
     private fun rememberSessionTail() {
         val text = transcript.toString().trim()
         if (text.length < 40) return
-        val tail = if (text.length > 1200) text.substring(text.length - 1200) else text
+        val tail = if (text.length > 800) text.substring(text.length - 800) else text
         val memory = loadMemory()
         try {
             memory.put("ultima_sessione", tail)
@@ -1098,6 +1104,80 @@ class MainActivity : AppCompatActivity() {
             return
         }
         saveMemory(memory)
+    }
+
+    private fun appendSummary(summary: String) {
+        val clean = summary.trim().replace(Regex("\\s+"), " ")
+        if (clean.isEmpty()) return
+        val memory = loadMemory()
+        val existing = memory.optJSONArray("riassunti") ?: JSONArray()
+        val kept = JSONArray()
+        val from = maxOf(0, existing.length() - 4)
+        for (i in from until existing.length()) kept.put(existing.optString(i))
+        kept.put(if (clean.length > 700) clean.substring(0, 700) else clean)
+        try {
+            memory.put("riassunti", kept)
+        } catch (t: Throwable) {
+            return
+        }
+        saveMemory(memory)
+    }
+
+    private fun requestSummary(token: String, conversation: String): String? {
+        val prompt = "Sei l'archivista di un assistente personale. Dalla conversazione qui sotto ricava in italiano, " +
+            "in massimo 8 righe, i fatti permanenti sull'utente (nome, famiglia, gusti, salute, appuntamenti, abitudini) " +
+            "e gli argomenti rimasti aperti. Scrivi solo appunti brevi, senza saluti ne' frasi di cortesia.\n\n" + conversation
+        for (model in listOf("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash")) {
+            try {
+                val payload = JSONObject().apply {
+                    put("contents", JSONArray().put(JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                    }))
+                    put("generationConfig", JSONObject().apply {
+                        put("temperature", 0.2)
+                        put("maxOutputTokens", 400)
+                    })
+                }
+                val request = Request.Builder()
+                    .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$token")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                buildUpdateClient().newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use
+                    val raw = response.body?.string() ?: return@use
+                    val text = JSONObject(raw).optJSONArray("candidates")
+                        ?.optJSONObject(0)?.optJSONObject("content")
+                        ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text")
+                    if (!text.isNullOrBlank()) return text
+                }
+            } catch (t: Throwable) {
+                debugLog("riassunto non riuscito ($model): ${t.javaClass.simpleName}")
+            }
+        }
+        return null
+    }
+
+    // Nothing has to be asked: every session is summarised on its own and the
+    // summary is handed to the next session, so the memory grows by itself.
+    private fun summarizeSession() {
+        val text = transcript.toString().trim()
+        if (text.length < 200) return
+        if (text.length <= summarizedLength) return
+        val token = getSharedPreferences("HiBuddyPrefs", Context.MODE_PRIVATE)
+            .getString(PREF_KEY_NAME, "")?.trim() ?: ""
+        if (token.isEmpty()) return
+        summarizedLength = text.length
+        val snapshot = if (text.length > 12000) text.substring(text.length - 12000) else text
+        thread {
+            val summary = requestSummary(token, snapshot)
+            if (summary != null) {
+                appendSummary(summary)
+                debugLog("memoria aggiornata")
+            } else {
+                appendSummary("Ultima conversazione: " + snapshot.takeLast(400))
+            }
+        }
     }
 
     private fun systemInstructionText(): String {
@@ -1115,6 +1195,13 @@ class MainActivity : AppCompatActivity() {
             builder.append("\n\nFatti che hai gia' in memoria:")
             for (i in 0 until facts.length()) {
                 builder.append("\n- ").append(facts.optString(i))
+            }
+        }
+        val summaries = memory.optJSONArray("riassunti")
+        if (summaries != null && summaries.length() > 0) {
+            builder.append("\n\nCose emerse nelle conversazioni precedenti:")
+            for (i in 0 until summaries.length()) {
+                builder.append("\n- ").append(summaries.optString(i))
             }
         }
         val last = memory.optString("ultima_sessione").trim()
@@ -1978,6 +2065,7 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         stopWakeListening()
         rememberSessionTail()
+        summarizeSession()
     }
 
     override fun onDestroy() {
